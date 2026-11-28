@@ -32,12 +32,22 @@ pub fn preprocess<'a>(
 
     // ─── Paso 1: Extraer valores numéricos con clipping IoT + imputación ───
     // ✅ ZERO-COPY KEYS: Las llaves son &str prestados del contrato
+    // C4: match separado en tres ramas semánticas:
+    //   - Number: usar el valor (fail-closed si no es f64-representable)
+    //   - None | Null: imputar con la media de entrenamiento (ausencia legítima)
+    //   - otros tipos: rechazar (invalid ≠ missing)
     let mut numeric_values: HashMap<&str, f64> = HashMap::new();
     for (i, col) in contract.numeric_imputer.columns.iter().enumerate() {
         let col_str = col.as_str();
         let mut imputed = match raw_input.get(col_str) {
-            Some(Value::Number(n)) => n.as_f64().unwrap_or(contract.numeric_imputer.values[i]),
-            _ => contract.numeric_imputer.values[i],
+            Some(Value::Number(n)) => n.as_f64().ok_or_else(|| format!(
+                "C4: payload.{}: Number sin representación f64", col_str
+            ))?,
+            None | Some(Value::Null) => contract.numeric_imputer.values[i],
+            Some(other) => return Err(format!(
+                "C4: payload.{}: tipo inválido ({}), se esperaba Number o Null",
+                col_str, json_type_of(other)
+            )),
         };
 
         // Aplicar bounds si es una feature IoT (clipping automático)
@@ -50,6 +60,8 @@ pub fn preprocess<'a>(
 
     // ─── Paso 2: Extraer valores categóricos con imputación ───
     // ✅ EL ARMA SECRETA: Cow<'a, str> para evitar clonar strings categóricos
+    // C5: categorías tienen el mismo patrón (None|Null vs otros tipos),
+    //     no cubiertas por censo B2. Deuda documentada, no arreglada aquí.
     let mut categorical_values: HashMap<&str, Cow<'a, str>> = HashMap::new();
     for (i, col) in contract.categorical_imputer.columns.iter().enumerate() {
         let col_str = col.as_str();
@@ -139,4 +151,17 @@ pub fn preprocess<'a>(
         // ✅ Clonamos el vector de nombres UNA SOLA VEZ al final, no en cada iteración.
         feature_names: contract.feature_order.clone(), 
     })
+}
+
+/// Nombre del tipo JSON para mensajes de error de C4. Estable entre
+/// versiones de serde_json; el Display de Value puede cambiar.
+fn json_type_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "Null",
+        Value::Bool(_) => "Bool",
+        Value::Number(_) => "Number",
+        Value::String(_) => "String",
+        Value::Array(_) => "Array",
+        Value::Object(_) => "Object",
+    }
 }
