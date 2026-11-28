@@ -25,8 +25,9 @@ pub struct InferenceContract {
     pub iot_features: Vec<String>,
 
     /// Rangos de validación para features IoT: feature -> [min, max]
-    /// En JSON son arrays [lo, hi], parseados como Vec<f64> de 2 elementos.
-    pub iot_bounds: HashMap<String, Vec<f64>>,
+    /// En JSON son arrays [lo, hi] de exactamente 2 elementos finitos con lo ≤ hi.
+    /// `[f64; 2]` rechaza longitud ≠ 2 en el parse; from_json valida el orden.
+    pub iot_bounds: HashMap<String, [f64; 2]>,
 
     /// Campos prohibidos que NO deben aparecer en el input (PII, etc.).
     pub forbidden_fields: Vec<String>,
@@ -85,8 +86,25 @@ pub struct ScalerConfig {
 
 impl InferenceContract {
     pub fn from_json(json_str: &str) -> Result<Self, String> {
-        serde_json::from_str(json_str)
-            .map_err(|e| format!("Error parseando contrato: {}", e))
+        let contract: Self = serde_json::from_str(json_str)
+            .map_err(|e| format!("Error parseando contrato: {}", e))?;
+
+        // C2: invariante lo ≤ hi, ambos finitos. Fail-closed.
+        // Serde ya rechazó longitud ≠ 2; acá cerramos el orden y la finitud.
+        for (feature, &[lo, hi]) in &contract.iot_bounds {
+            if !lo.is_finite() || !hi.is_finite() {
+                return Err(format!(
+                    "C2: bound de '{feature}' no finito: [{lo}, {hi}]"
+                ));
+            }
+            if lo > hi {
+                return Err(format!(
+                    "C2: bound de '{feature}' invertido: lo={lo} > hi={hi}"
+                ));
+            }
+        }
+
+        Ok(contract)
     }
 
     /// Retorna el índice de una feature en el scaler.
@@ -97,15 +115,9 @@ impl InferenceContract {
     // ── Métodos helper para IoT ──
 
     /// Obtiene los bounds de una feature IoT como (min, max).
-    /// Retorna None si la feature no tiene bounds o el formato es inválido.
+    /// Retorna None si la feature no tiene bounds.
     pub fn iot_bound(&self, feature: &str) -> Option<(f64, f64)> {
-        self.iot_bounds.get(feature).and_then(|bounds| {
-            if bounds.len() == 2 {
-                Some((bounds[0], bounds[1]))
-            } else {
-                None
-            }
-        })
+        self.iot_bounds.get(feature).map(|&[lo, hi]| (lo, hi))
     }
 
     /// Verifica si una feature es IoT (está en iot_features).
@@ -136,7 +148,7 @@ mod tests {
     #[test]
     fn test_iot_bound_parsing() {
         let mut bounds = HashMap::new();
-        bounds.insert("app_open_count_30d".to_string(), vec![0.0, 365.0]);
+        bounds.insert("app_open_count_30d".to_string(), [0.0, 365.0]);
 
         let contract = InferenceContract {
             version: 1,
