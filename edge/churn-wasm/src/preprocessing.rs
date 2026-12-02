@@ -60,16 +60,20 @@ pub fn preprocess<'a>(
 
     // ─── Paso 2: Extraer valores categóricos con imputación ───
     // ✅ EL ARMA SECRETA: Cow<'a, str> para evitar clonar strings categóricos
-    // C5: categorías tienen el mismo patrón (None|Null vs otros tipos),
-    //     no cubiertas por censo B2. Deuda documentada, no arreglada aquí.
+    // C5: mismo patrón que C4. Match separa String (usar) de None|Null
+    //     (imputar) de otros tipos (Err). Cierra la familia C1–C5.
     let mut categorical_values: HashMap<&str, Cow<'a, str>> = HashMap::new();
     for (i, col) in contract.categorical_imputer.columns.iter().enumerate() {
         let col_str = col.as_str();
         let imputed = match raw_input.get(col_str) {
-            // Si viene del JSON, tomamos prestado el string (Zero-copy)
             Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
-            // Si hay que imputar, tomamos prestado del contrato (Zero-copy)
-            _ => Cow::Borrowed(contract.categorical_imputer.values[i].as_str()),
+            None | Some(Value::Null) => {
+                Cow::Borrowed(contract.categorical_imputer.values[i].as_str())
+            }
+            Some(other) => return Err(format!(
+                "C5: payload.{}: tipo inválido ({}), se esperaba String o Null",
+                col_str, json_type_of(other)
+            )),
         };
         categorical_values.insert(col_str, imputed);
     }

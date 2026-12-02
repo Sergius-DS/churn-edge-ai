@@ -18,6 +18,12 @@
 //!   otros tipos (Err). El primer test se conserva: `{}` sigue siendo Ok
 //!   (ausencia total legítima). El segundo se invierte: string → Err.
 //!   Se agrega un tercer test positivo: `null` → Ok (ausencia explícita ≠ invalid).
+//!
+//! - C5 (este commit): mismo patrón que C4 aplicado a payload categórico.
+//!   El match `_ => imputer` colapsaba ausencia, null y tipo inválido.
+//!   Ahora String (usar), None|Null (imputar), otros tipos (Err con "C5:").
+//!   Se agregan dos tests: rechazo de number en campo string, y control
+//!   positivo de null categórico (simetría con census_null_is_treated_as_absence).
 
 use churn_wasm::contract::InferenceContract;
 use churn_wasm::preprocessing::preprocess;
@@ -71,4 +77,33 @@ fn census_null_is_treated_as_absence() {
     let r = preprocess(&json!({ "Total_Trans_Ct": null }), &c);
     assert!(r.is_ok(),
         "null es ausencia explícita: debe imputarse, no rechazarse");
+}
+
+/// C5: invalid ≠ missing en categóricos.
+/// `{"Gender": 42}` (number donde se espera string) debe rechazarse.
+/// Antes de C5, caía en `_` y se imputaba a la moda silenciosamente.
+#[test]
+fn census_number_where_string_expected_is_rejected() {
+    let c = live();
+    let r = preprocess(&json!({ "Gender": 42 }), &c);
+    assert!(r.is_err(),
+        "C5: number en campo categórico debe rechazarse");
+    let err = r.err().unwrap();
+    assert!(err.contains("C5:"),
+        "el rechazo debe venir de la validación categórica: {err}");
+    assert!(err.contains("Gender"),
+        "el error debe nombrar el campo que falló: {err}");
+    assert!(err.contains("Number"),
+        "el error debe nombrar el tipo recibido: {err}");
+}
+
+/// C5: ausencia explícita en categórico sigue imputándose.
+/// Control positivo simétrico a `census_null_is_treated_as_absence` (numérico).
+/// La frontera `invalid ≠ missing` se defiende en ambos tipos.
+#[test]
+fn census_null_is_treated_as_absence_in_categorical() {
+    let c = live();
+    let r = preprocess(&json!({ "Gender": null }), &c);
+    assert!(r.is_ok(),
+        "null en categórico es ausencia explícita: debe imputarse");
 }
