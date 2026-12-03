@@ -473,9 +473,9 @@ The Rust engine is responsible for:
 | **Consent gate** | `lib.rs:66` refuses to infer without consent when the contract requires it |
 | **Parsing with `serde`** | Nodes are modeled as `enum` (`Leaf`/`Split`) to eliminate invalid states at compile time |
 
-> ⚠️ **Declared gap:** the crate validates neither the contract version nor
-> `model_sha256` (`sha2` absent from `Cargo.toml`). Four contract fields are
-> optional and default to off. See "Current status".
+> ⚠️ **Declared gap:** the crate validates neither the contract version nor verifies the
+> `model_sha256` (`sha2` absent from `Cargo.toml`). The four controls are now
+> mandatory (C3) and `base_score` is parsed fail-closed (C1). See "Current status".
 
 ### 💡 Case study: why `f32` and not `f64`
 
@@ -590,27 +590,27 @@ explicitly and their result is verified by hash.
 
 ```text
 churn-edge-ai/
+├── .devcontainer/                      # Environment reproducibility (local fail-closed)
+│   └── devcontainer.json
 ├── .github/workflows/
 │   ├── ci.yml                          # python-gates + rust-wasm
 │   └── deploy-pages.yml                # uploads ./edge in full
+├── .gitattributes
 ├── .gitignore
 ├── pyproject.toml
 ├── uv.lock                             # fail-closed pin
 ├── run_all.py                          # 3 scripts + z gate
 ├── README.md · README.en.md
+├── CASE_STUDY.md · LIMITATIONS.md      # Scope bounding and audit context
 │
 ├── data/
 │   ├── raw/Credit_card_churn.csv       # immutable origin, control group
-│   ├── curated/                        # SSOT + manifests + quarantine
+│   ├── curated/                        # SSOT + curation_manifest.json + quarantine.csv
 │   └── synthetic/iot_features_metadata.json
-│   # data/processed/ ignored: regenerable derivative
 │
 ├── docs/
 │   ├── adr/0004 · 0005 · 0006
 │   └── evidence/2026-11-audit-raw.{json,log}
-│
-├── model_artifacts/                    # fully ignored
-│   └── edge_iot/                       # binaries + metrics + provenance
 │
 ├── edge/
 │   ├── xgb_model_edge_iot.json         # 34 features, 200 trees
@@ -625,10 +625,12 @@ churn-edge-ai/
 │       ├── Cargo.toml · Cargo.lock
 │       ├── pkg/                        # WASM tracked for Pages
 │       ├── src/{lib,contract,preprocessing,model,inference}.rs
-│       └── tests/{contract_live,parity_raw_iot}.rs
+│       └── tests/{census_*,contract_live,parity_raw_iot}.rs  # Gatekeeper bounds + parity
 │
-├── mock_bank/
+├── mock_bank/                          # Upstream simulation and contract validation
+│   ├── main.py · __init__.py · README.md
 ├── src/
+│   ├── __init__.py                     # Packaging compliance
 │   ├── config.py                       # no constants from retired lineages
 │   ├── data_contract.py                # ingestion contract v1.1.0
 │   ├── data_loading.py · preprocessing.py · train.py · synthetic_iot.py
@@ -671,8 +673,8 @@ The contract is **byte-deterministic**: `created_at` lives in
 `export_manifest_edge_iot.json`, not here. Two consecutive exports produce the
 same `sha256`.
 
-> ⚠️ `model_sha256` travels in the contract; the engine does not verify it yet.
-> Declared gap, with a closure plan in the B → C → D sequence.
+> Declared gap. B and C1–C5 are merged; closing this gap is **D**
+> (`sha2` in `Cargo.toml` + `verify_artifact` against the contract hash).
 
 ---
 
@@ -719,16 +721,29 @@ python scripts/check_contract_posture.py    # 4 controls present AND armed
 cd edge/churn-wasm && cargo test -- --nocapture
 ```
 
-12 tests: 7 unit tests (`contract`, `inference`, `lib`) + `contract_live` (1) +
-`parity_raw_iot` (4: end-to-end parity, privacy firewall, silent clipping characterization, sensitive golden).
+25 tests across 7 binaries:
 
-Expected output of the IoT parity test (verbatim):
+| Binary | Tests | What it certifies |
+|---|---:|---|
+| unit tests (`src/lib.rs`) | 7 | sigmoid, error response, contract accessors |
+| `census_base_score.rs` | 3 | `"[5E-1]"` → logit(0.5)=0; `"[3E-1]"` → −0.847298; outside `(0,1)` → `Err`; legacy format |
+| `census_bounds_schema.rs` | 3 | `[]`, `[100,0]`, `[1,2,3]` rejected at parse time |
+| `census_contract_schema.rs` | 2 | `{}` rejected due to base fields; contract without the 4 controls rejected |
+| `census_payload.rs` | 5 | `{}` and `null` imputed; string/bool/array/object → `Err`; numeric and categorical |
+| `contract_live.rs` | 1 | deployed contract deserializes |
+| `parity_raw_iot.rs` | 4 | typical parity (1.81e-11) + sensitive parity (1.02e-9), privacy firewall, silent clipping characterization |
+
+The four `census_*` tests began as a **characterization census**: they asserted
+the default and passed because of it (`fe8e996`). They were inverted one by one
+in C1–C5. The diff of each inversion is the evidence of hardening.
+
+Expected IoT parity output:
 
 ```text
 🐍 Python (expected): 0.00150453
 🦀 Rust   (got):      0.00150453
 📉 Diff:              1.81e-11
-🏁 Resultado:         ✅ PASS
+🏁 Result:            ✅ PASS
 ```
 
 The three consistency asserts (`threshold`, `n_features`, `n_trees`) **read
@@ -982,9 +997,9 @@ measurement.
       `Cargo.toml`. The hash travels in the contract; the engine does not check it yet
 - [ ] **Clipping with a flag** — today it clips silently. An impossible input
       (`app_open = 9999`) produces a plausible prediction with no marker
-- [ ] **Mandatory controls in the schema** — four `#[serde(default)]`
-      attributes leave `forbidden_fields`, `iot_bounds`, `iot_features`, and
-      `consent_required` off by default
+- [x] **Mandatory controls in the schema** — the four `#[serde(default)]`
+      attributes were removed (C3). A contract without `forbidden_fields`, `iot_bounds`,
+      `iot_features`, and `consent_required` no longer deserializes.
 - [ ] Rust test over the scaled samples
 - [ ] Cross-platform compilation (Android `.so`, iOS `.a`)
 - [ ] Formal benchmarking with `criterion.rs`
@@ -1019,7 +1034,10 @@ measurement.
 
 **Known, declared gaps:**
 1. The engine does not verify the model's SHA-256 (`sha2` absent from the crate)
-2. Four contract controls are optional with a permissive default
+2. ~~Four contract controls are optional with a permissive default.~~
+   **Closed (C3):** the four `#[serde(default)]` attributes were removed. A contract without
+   `iot_features` / `iot_bounds` / `forbidden_fields` / `consent_required` no longer
+   deserializes. Inverted census in `census_contract_schema.rs`.
 3. IoT clipping emits no flag: impossible input → plausible prediction
 4. The 14 **numeric** banking columns have no bounds at inference time
 5. `best_round` is at the CV ceiling; early stopping is inert on a monotonic
@@ -1036,7 +1054,10 @@ than one in the middle zone.~~ **Closed:** second golden at `p=47.4406%`
    **The publishable number is the test-set one**
 8. The retention policy is in the binary, not in the application
 
-Gaps 1–4 have a closure plan in the B → C → D sequence.
+Gaps 1, 3, and 4 remain open; gap 2 was closed in C3 (required schema
+checks). Census B and the C1–C5 series are merged: each census was
+reversed in the same diff that applied its guard. D remains (types +
+integrity: `OnceLock<Result<Engine, InitError>>`, `sha2`, `verify_artifact`).
 
 ---
 

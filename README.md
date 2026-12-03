@@ -469,8 +469,8 @@ El motor en Rust es responsable de:
 | **Parsing con `serde`** | Los nodos se modelan como `enum` (`Leaf`/`Split`) para eliminar estados inválidos en compilación |
 
 > ⚠️ **Gap declarado:** el crate no valida la versión del contrato ni verifica el
-> `model_sha256` (`sha2` ausente de `Cargo.toml`). Cuatro campos del contrato son
-> opcionales con default apagado. Ver "Estado actual".
+> `model_sha256` (`sha2` ausente de `Cargo.toml`). Los cuatro controles ahora son
+> obligatorios (C3) y `base_score` se parsea fail-closed (C1). Ver "Estado actual".
 
 ### 💡 Caso de estudio: por qué `f32` y no `f64`
 
@@ -585,27 +585,27 @@ explícitamente y su resultado se verifica por hash.
 
 ```text
 churn-edge-ai/
+├── .devcontainer/                      # Reproducibilidad de entorno (fail-closed local)
+│   └── devcontainer.json
 ├── .github/workflows/
 │   ├── ci.yml                          # python-gates + rust-wasm
 │   └── deploy-pages.yml                # sube ./edge completo
+├── .gitattributes
 ├── .gitignore
 ├── pyproject.toml
 ├── uv.lock                             # pin fail-closed
 ├── run_all.py                          # 3 scripts + gate z
 ├── README.md · README.en.md
+├── CASE_STUDY.md · LIMITATIONS.md      # Acotación de alcance y contexto de auditoría
 │
 ├── data/
 │   ├── raw/Credit_card_churn.csv       # origen inmutable, grupo de control
-│   ├── curated/                        # SSOT + manifests + quarantine
+│   ├── curated/                        # SSOT + curation_manifest.json + quarantine.csv
 │   └── synthetic/iot_features_metadata.json
-│   # data/processed/ ignorado: derivado regenerable
 │
 ├── docs/
 │   ├── adr/0004 · 0005 · 0006
 │   └── evidence/2026-11-audit-raw.{json,log}
-│
-├── model_artifacts/                    # ignorado por completo
-│   └── edge_iot/                       # binarios + metrics + provenance
 │
 ├── edge/
 │   ├── xgb_model_edge_iot.json         # 34 features, 200 árboles
@@ -620,10 +620,12 @@ churn-edge-ai/
 │       ├── Cargo.toml · Cargo.lock
 │       ├── pkg/                        # WASM trackeado para Pages
 │       ├── src/{lib,contract,preprocessing,model,inference}.rs
-│       └── tests/{contract_live,parity_raw_iot}.rs
+│       └── tests/{census_*,contract_live,parity_raw_iot}.rs  # Gatekeeper bounds + parity
 │
-├── mock_bank/
+├── mock_bank/                          # Simulación de upstream y validación de contrato
+│   ├── main.py · __init__.py · README.md
 ├── src/
+│   ├── __init__.py                     # Cumplimiento de empaquetado
 │   ├── config.py                       # sin constantes de linajes retirados
 │   ├── data_contract.py                # contrato de ingestión v1.1.0
 │   ├── data_loading.py · preprocessing.py · train.py · synthetic_iot.py
@@ -666,8 +668,8 @@ El contrato es **byte-determinista**: `created_at` vive en
 `export_manifest_edge_iot.json`, no acá. Dos exports consecutivos producen el
 mismo `sha256`.
 
-> ⚠️ El `model_sha256` viaja en el contrato; el motor todavía no lo verifica.
-> Gap declarado, con plan de cierre en la secuencia B → C → D.
+> Gap declarado. B y C1–C5 ya están mergeados; el cierre de este gap es **D**
+> (`sha2` en `Cargo.toml` + `verify_artifact` contra el hash del contrato).
 
 ---
 
@@ -714,8 +716,21 @@ python scripts/check_contract_posture.py    # 4 controles presentes Y armados
 cd edge/churn-wasm && cargo test -- --nocapture
 ```
 
-12 tests: 7 unitarios (`contract`, `inference`, `lib`) + `contract_live` (1) +
-`parity_raw_iot` (4: paridad end-to-end, firewall de privacidad, caracterización del clipping silencioso, golden sensible).
+25 tests en 7 binaries:
+
+| Binary | Tests | Qué certifica |
+|---|---:|---|
+| unitarios (`src/lib.rs`) | 7 | sigmoide, error response, accessors del contrato |
+| `census_base_score.rs` | 3 | `"[5E-1]"` → logit(0.5)=0; `"[3E-1]"` → −0.847298; fuera de `(0,1)` → `Err`; formato legado |
+| `census_bounds_schema.rs` | 3 | `[]`, `[100,0]`, `[1,2,3]` rechazados en el parse |
+| `census_contract_schema.rs` | 2 | `{}` rechazado por campos base; contrato sin los 4 controles rechazado |
+| `census_payload.rs` | 5 | `{}` y `null` imputados; string/bool/array/object → `Err`; numérico y categórico |
+| `contract_live.rs` | 1 | el contrato desplegado deserializa |
+| `parity_raw_iot.rs` | 4 | paridad típico (1.81e-11) + sensible (1.02e-9), firewall, caracterización del clipping |
+
+Los cuatro `census_*` nacieron como **censo de caracterización**: afirmaban el
+defecto y pasaban por eso (`fe8e996`). Se invirtieron uno por uno en C1–C5.
+El diff de cada inversión es la evidencia del endurecimiento.
 
 Salida esperada de la paridad IoT:
 
@@ -976,9 +991,9 @@ tráfico y descendían del archivo mutado. Recuperables desde el tag
       `Cargo.toml`. El hash viaja en el contrato; el motor todavía no lo comprueba
 - [ ] **Clipping con flag** — hoy clipea en silencio. Un input imposible
       (`app_open = 9999`) produce una predicción plausible sin marcador
-- [ ] **Controles obligatorios en el esquema** — cuatro `#[serde(default)]`
-      dejan `forbidden_fields`, `iot_bounds`, `iot_features` y
-      `consent_required` apagados por omisión
+- [x] **Controles obligatorios en el esquema** — los cuatro atributos `#[serde(default)]`
+      fueron eliminados (C3). Un contrato sin `forbidden_fields`, `iot_bounds`,
+      `iot_features` y `consent_required` ya no deserializa.
 - [ ] Test Rust sobre las muestras escaladas
 - [ ] Compilación multiplataforma (Android `.so`, iOS `.a`)
 - [ ] Benchmarking formal con `criterion.rs`
@@ -1014,7 +1029,10 @@ tráfico y descendían del archivo mutado. Recuperables desde el tag
 
 **Gaps conocidos, declarados:**
 1. El motor no verifica el SHA-256 del modelo (`sha2` ausente del crate)
-2. Cuatro controles del contrato son opcionales con default permisivo
+2. ~~Cuatro controles del contrato son opcionales con default permisivo.~~
+   **Cerrado (C3):** los cuatro atributos `#[serde(default)]` fueron eliminados. Un contrato sin
+   `iot_features` / `iot_bounds` / `forbidden_fields` / `consent_required` ya no
+   deserializa. Censo invertido en `census_contract_schema.rs`.
 3. El clipping IoT no emite flag: input imposible → predicción plausible
 4. Las 14 columnas bancarias **numéricas** no tienen bounds en inferencia
 5. `best_round` está en el techo del CV; el early-stopping es inerte sobre una
@@ -1028,7 +1046,10 @@ tráfico y descendían del archivo mutado. Recuperables desde el tag
    **El número publicable es el de test**
 8. La política de retención está en el binario, no en la aplicación
 
-Los gaps 1–4 tienen plan de cierre en la secuencia B → C → D.
+Los gaps 1, 3 y 4 siguen abiertos; el 2 se cerró en C3 (controles obligatorios
+en el esquema). El censo B y la serie C1–C5 están mergeados: cada censo se
+invirtió en el mismo diff que aplicó su control. Queda D (tipos + integridad:
+`OnceLock<Result<Engine, InitError>>`, `sha2`, `verify_artifact`).
 
 **Estado del motor Rust/WASM:**
 - Paridad matemática verificada (diff < 1e-12)
